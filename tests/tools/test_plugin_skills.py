@@ -107,6 +107,21 @@ class TestPluginContextRegisterSkill:
         ctx.register_skill("my-skill", skill_md, "A test skill")
         assert ctx._manager.find_plugin_skill("testplugin:my-skill") == skill_md
 
+    @pytest.mark.parametrize(("kwargs", "expected_description", "expected_platforms"), [
+        ({"description": "From registration"}, "From registration", ["linux"]),
+        ({"frontmatter": {"description": "From supplied frontmatter", "platforms": ["macos"]}},
+         "From supplied frontmatter", ["macos"]),
+        ({"frontmatter": {}}, "From file", None),
+    ])
+    def test_registration_metadata_precedence(self, ctx, tmp_path, kwargs, expected_description, expected_platforms):
+        md = tmp_path / "SKILL.md"
+        md.write_text("---\ndescription: From file\nplatforms: [linux]\n---\n", encoding="utf-8")
+        ctx.register_skill("guide", md, **kwargs)
+
+        [meta] = ctx._manager.list_plugin_skill_metadata()
+        assert meta["description"] == expected_description
+        assert meta["frontmatter"].get("platforms") == expected_platforms
+
     def test_rejects_colon_in_name(self, ctx, tmp_path):
         md = tmp_path / "SKILL.md"
         md.write_text("test")
@@ -157,6 +172,31 @@ class TestPluginContextRegisterSkill:
         ctx.register_skill("foo", second)
 
         assert ctx._manager.find_plugin_skill("testplugin:foo") == second
+
+
+def test_plugin_skill_frontmatter_controls_prompt_row(tmp_path, monkeypatch):
+    from agent.prompt_builder import build_skills_system_prompt
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "skills").mkdir()
+    plugin = tmp_path / "plugins" / "reports"
+    plugin.mkdir(parents=True)
+    (tmp_path / "config.yaml").write_text("plugins:\n  enabled: [reports]\n", encoding="utf-8")
+    (plugin / "plugin.yaml").write_text("name: reports\nversion: 1.0.0\n", encoding="utf-8")
+    (plugin / "__init__.py").write_text(
+        "from pathlib import Path\ndef register(ctx):\n"
+        "    ctx.register_skill('summary', Path(__file__).with_name('SKILL.md'))\n",
+        encoding="utf-8",
+    )
+    (plugin / "SKILL.md").write_text(
+        "---\ndescription: Summarize reports.\nmetadata:\n  hermes:\n"
+        "    requires_toolsets: [terminal]\n---\n",
+        encoding="utf-8",
+    )
+
+    assert "reports:summary: Summarize reports." in build_skills_system_prompt(available_toolsets={"terminal"})
+    assert "reports:summary" not in build_skills_system_prompt(available_toolsets=set())
+
 
 # ── skill_view qualified name dispatch ────────────────────────────────────
 

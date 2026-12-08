@@ -37,7 +37,7 @@ def register_skill(
     listed by ``skills_list`` and in the system prompt's ``<available_skills>`` while the plugin
     is enabled. Not copied into ``~/.hermes/skills/``. Raises ``ValueError`` (``':'``/invalid
     chars) or ``FileNotFoundError``."""
-    from agent.skill_utils import _NAMESPACE_RE
+    from agent.skill_utils import _NAMESPACE_RE, parse_frontmatter
     from hermes_cli.plugins_manifest import _portable_slug
     if ":" in name:
         raise ValueError(f"Skill name '{name}' must not contain ':' (the namespace is derived from the "
@@ -58,10 +58,21 @@ def register_skill(
     if existing and (self.manifest.portable
                      or (existing.get("portable") and existing.get("plugin_key") != self.plugin_id)):
         raise ValueError(f"Plugin skill '{qualified}' is already registered by plugin '{existing.get('plugin_key')}'")
+    metadata = dict(frontmatter or {})
+    description = description or str(metadata.get("description") or "")
+    if (frontmatter is None or not description) and path.is_file():
+        try:
+            parsed, _ = parse_frontmatter(path.read_text(encoding="utf-8-sig", errors="replace"))
+        except OSError as exc:
+            logger.warning("Could not read metadata for plugin skill %s: %s", qualified, exc)
+        else:
+            if frontmatter is None:
+                metadata = parsed
+            description = description or str(parsed.get("description") or "")
     entry = {
         "path": path, "plugin": namespace, "plugin_key": self.plugin_id, "plugin_name": self.manifest.name,
         "portable": self.manifest.portable, "bare_name": name,
-        "description": description, "frontmatter": dict(frontmatter or {}),
+        "description": description, "frontmatter": metadata,
     }
     return self._register_entry("skill", qualified, self._manager._plugin_skills, entry,
                                 "Plugin %s registered skill: %s", qualified)
