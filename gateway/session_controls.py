@@ -120,13 +120,14 @@ def _log_storage_failure(profile, method, session_id, exc: sqlite3.Error | Persi
 
 # ``session.detach end_reason``: a short snake_case label, stored verbatim as ``sessions.end_reason``.
 _END_REASON = re.compile(r'[a-z][a-z_]{0,31}')
-# Verbs whose param sets are closed and never carried a ``profile`` key.
+# These handlers take their profile from the routed authority.
 _PROFILE_IMPLICIT = frozenset({'session.create', 'session.list', 'session.info', 'session.resume', 'session.detach',
                                'prompt.submit', 'prompt.receipt', 'prompt.cancel', 'prompt.resolve_unknown',
                                'prompt.steer_queued', 'prompt.replace_queued', 'prompt.resume_queue',
                                'session.interrupt', 'session.events.since', 'session.mutate', 'session.stats',
                                'session.account_usage',
-                               'approval.respond', 'clarify.respond'})
+                               'approval.respond', 'clarify.respond',
+                               'bot_relay.roster.sync', 'bot_relay.outbox.drain', 'bot_relay.reply'})
 
 
 def display_projection(history, profile_home, image_urls=True):
@@ -389,8 +390,7 @@ class AuthorityConnection:
                     'code': 4001, 'message': exc.reason, 'data': _refusal_data(exc)}}
             if routed is not None:
                 return await routed.dispatch(request)
-            # Our own home: the scope is implicit for the strict session verbs, which refuse
-            # unknown keys; every other handler validates ``profile`` itself.
+            # The selector has reached its home. Strip it for handlers with implicit scope.
             if method in _PROFILE_IMPLICIT:
                 params = {key: value for key, value in params.items() if key != 'profile'}
         if getattr(self.authority, 'retired', False):

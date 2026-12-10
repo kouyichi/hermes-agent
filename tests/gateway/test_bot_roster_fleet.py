@@ -133,6 +133,26 @@ def _rows(result):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('profile', ['default', 'alpha'])
+async def test_shared_socket_relays_for_the_selected_profile(fleet, profile):
+    from bots.relay import enqueue_envelope, read_remote_roster
+
+    desktop = fleet.connect('default', scope='host')
+    home = fleet.homes[profile]
+    peer = {'profile': 'remote', 'handle': 'remote', 'connection_id': 'peer'}
+    synced = await fleet.call(desktop, 'bot_relay.roster.sync', profile=profile, agents=[peer])
+    assert synced == {'count': 1}
+    assert [row['profile'] for row in read_remote_roster(home)] == ['remote']
+
+    envelope = enqueue_envelope(home, target=peer, message='hello', sender_profile=profile, sender_handle=profile)
+    drained = await fleet.call(desktop, 'bot_relay.outbox.drain', profile=profile)
+    assert [row['id'] for row in drained['envelopes']] == [envelope['id']]
+    replied = await fleet.call(desktop, 'bot_relay.reply', profile=profile, id=envelope['id'], reply='ack')
+    assert replied == {'ok': True}
+    assert await fleet.call(desktop, 'bot_relay.outbox.drain', profile=profile) == {'envelopes': []}
+
+
+@pytest.mark.asyncio
 async def test_every_bot_row_resolves_its_own_bot_chat_whichever_bot_is_active(fleet):
     chats = await fleet.bot_chats()
     # "Open recent session" offers the newest chat a picker shows: never a hidden Bot Chat.
