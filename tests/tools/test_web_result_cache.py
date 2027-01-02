@@ -402,3 +402,100 @@ def test_ttl_clamping(monkeypatch):
     assert wrc.ttl_seconds() == 1440 * 60.0   # ceiling 24h
     monkeypatch.setattr(wrc, "_web_config", lambda: {"cache_ttl_minutes": "bogus"})
     assert wrc.ttl_seconds() == 20 * 60.0     # default on garbage
+
+
+def test_index_eviction_unlinks_dropped_cache_files(monkeypatch, _isolated_cache):
+    from pathlib import Path
+
+    monkeypatch.setattr(wrc, "_INDEX_MAX_ENTRIES", 3)
+    for i in range(6):
+        assert extract_cache_put(f"https://example.com/page-{i}", f"body {i}")
+
+    saved = json.loads((_isolated_cache / wrc._INDEX_FILENAME).read_text())
+    assert len(saved) == 3
+    remaining = sorted(p.name for p in _isolated_cache.glob("*.cache.md"))
+    indexed = sorted(Path(row["file"]).name for row in saved.values())
+    assert remaining == indexed
+
+
+def test_save_index_prunes_expired_entries_and_files(monkeypatch, _isolated_cache):
+    monkeypatch.setattr(wrc, "_web_config", lambda: {"cache_ttl_minutes": 10})
+    stale_file = _isolated_cache / "old-0123456789abcdef.cache.md"
+    fresh_file = _isolated_cache / "new-fedcba9876543210.cache.md"
+    stale_file.write_text("stale body", encoding="utf-8")
+    fresh_file.write_text("fresh body", encoding="utf-8")
+    now = time.time()
+    wrc._save_index({
+        "old": {"url": "https://old.example", "file": str(stale_file), "fetched_at": now - 900},
+        "new": {"url": "https://new.example", "file": str(fresh_file), "fetched_at": now - 30},
+    })
+
+    saved = json.loads((_isolated_cache / wrc._INDEX_FILENAME).read_text())
+    assert list(saved) == ["new"]
+    assert not stale_file.exists()
+    assert fresh_file.exists()
+
+
+def test_save_index_never_unlinks_outside_or_truncate_files(monkeypatch, _isolated_cache, tmp_path):
+    outside = tmp_path / "keep.cache.md"
+    outside.write_text("outside", encoding="utf-8")
+    truncate_copy = _isolated_cache / "example.com-0123456789.md"
+    truncate_copy.write_text("truncate copy", encoding="utf-8")
+    target = _isolated_cache / "real-0123456789abcdef.cache.md"
+    target.write_text("real", encoding="utf-8")
+    link = _isolated_cache / "link-0123456789abcdef.cache.md"
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError):
+        link = None
+
+    old = time.time() - 3600
+    index = {
+        "outside": {"url": "https://a.example", "file": str(outside), "fetched_at": old},
+        "truncate": {"url": "https://b.example", "file": str(truncate_copy), "fetched_at": old},
+    }
+    if link is not None:
+        index["link"] = {"url": "https://c.example", "file": str(link), "fetched_at": old}
+    wrc._save_index(index)
+
+    assert outside.exists()
+    assert truncate_copy.exists()
+    assert target.exists()
+    if link is not None:
+        assert link.is_symlink()
+
+
+def test_cleanup_web_cache_sweeps_stale_markdown_and_dangling_index(monkeypatch, tmp_path):
+    import os
+
+    home = tmp_path / "fresh-home"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    # Absent dir must not be created.
+    assert wrc.cleanup_web_cache(max_age_hours=24) == 0
+    cache_dir = home / "cache" / "web"
+    assert not cache_dir.exists()
+
+    cache_dir.mkdir(parents=True)
+    old_cache = cache_dir / "old-1111111111111111.cache.md"
+    old_trunc = cache_dir / "old-2222222222.md"
+    fresh_cache = cache_dir / "fresh-3333333333333333.cache.md"
+    index_path = cache_dir / wrc._INDEX_FILENAME
+    old_cache.write_text("old cache", encoding="utf-8")
+    old_trunc.write_text("old trunc", encoding="utf-8")
+    fresh_cache.write_text("fresh cache", encoding="utf-8")
+    stale_ts = time.time() - (8 * 86400)
+    os.utime(old_cache, (stale_ts, stale_ts))
+    os.utime(old_trunc, (stale_ts, stale_ts))
+    index_path.write_text(json.dumps({
+        "old": {"url": "https://old.example", "file": str(old_cache), "fetched_at": time.time()},
+        "fresh": {"url": "https://fresh.example", "file": str(fresh_cache), "fetched_at": time.time()},
+    }), encoding="utf-8")
+    os.utime(index_path, (stale_ts, stale_ts))
+
+    removed = wrc.cleanup_web_cache()
+    assert removed == 2
+    assert not old_cache.exists()
+    assert not old_trunc.exists()
+    assert fresh_cache.exists()
+    assert index_path.exists()
+    assert list(json.loads(index_path.read_text(encoding="utf-8"))) == ["fresh"]

@@ -1017,6 +1017,48 @@ class TestHeadTailTruncation(unittest.TestCase):
         self.assertEqual(os.stat(cache_dir).st_mode & 0o7777, 0o2770)
         self.assertEqual(stat_mod.S_IMODE(os.stat(spill).st_mode), 0o600)
 
+    def test_cleanup_exec_cache_sweeps_stale_spills_only(self):
+        import time as time_mod
+        from hermes_constants import get_hermes_dir
+        from tools.code_execution_tool import EXEC_CACHE_MAX_AGE_HOURS, cleanup_exec_cache
+
+        cache_dir = get_hermes_dir("cache/exec", "exec_spill")
+        # Absent dir must not be created.
+        self.assertEqual(cleanup_exec_cache(), 0)
+        self.assertFalse(cache_dir.exists())
+
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        old_spill = cache_dir / "stdout-000000000001.txt"
+        fresh_spill = cache_dir / "stdout-000000000002.txt"
+        other_file = cache_dir / "notes.txt"
+        for p in (old_spill, fresh_spill, other_file):
+            p.write_text("data", encoding="utf-8")
+        stale = time_mod.time() - (EXEC_CACHE_MAX_AGE_HOURS + 1) * 3600
+        os.utime(old_spill, (stale, stale))
+        os.utime(other_file, (stale, stale))
+
+        self.assertEqual(cleanup_exec_cache(), 1)
+        self.assertFalse(old_spill.exists())
+        self.assertTrue(fresh_spill.exists())
+        self.assertTrue(other_file.exists())
+
+    def test_spill_full_stdout_prunes_stale_spills(self):
+        import time as time_mod
+        from hermes_constants import get_hermes_dir
+        from tools.code_execution_tool import EXEC_CACHE_MAX_AGE_HOURS, _spill_full_stdout
+
+        cache_dir = get_hermes_dir("cache/exec", "exec_spill")
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        old_spill = cache_dir / "stdout-deadbeef0000.txt"
+        old_spill.write_text("ancient", encoding="utf-8")
+        stale = time_mod.time() - (EXEC_CACHE_MAX_AGE_HOURS + 1) * 3600
+        os.utime(old_spill, (stale, stale))
+
+        spill = _spill_full_stdout("fresh output\n")
+        self.assertTrue(spill)
+        self.assertFalse(old_spill.exists())
+        self.assertTrue(os.path.exists(spill))
+
 
 class TestRpcTokenAuthorization(unittest.TestCase):
     """The per-session RPC token must gate socket dispatch (fail-closed).

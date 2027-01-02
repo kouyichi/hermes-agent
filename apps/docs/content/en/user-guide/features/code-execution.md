@@ -176,7 +176,7 @@ setting is no longer a separate switch.
 | Resource | Limit | Notes |
 |----------|-------|-------|
 | **Timeout** | 5 minutes (300s) | Script is killed with SIGTERM, then SIGKILL after 5s grace |
-| **Stdout** | 50 KB | Shown head-and-tail inline; the full output is saved to `~/.hermes/cache/exec/` and the path is included in the result |
+| **Stdout** | 50 KB | Shown head-and-tail inline; the full output is saved to `~/.hermes/cache/exec/` (capped at 5 MB per file, pruned after 7 days) and the path is included in the result |
 | **Stderr** | 10 KB from subprocesses | Included in the output. Past the limit, the start is kept with a notice of how much is missing |
 | **Tool calls** | 50 per execution | Error returned when limit reached |
 | **Tool call size** | About 64 MiB per call | Fixed, not configurable. On the local kernel, one `hermes_tools` call whose JSON-encoded request (tool name and arguments) grows past this before it ends is not read further: the call fails, usually with a connection error, and later calls work. The size is checked between socket reads, so a request up to one read (64 KiB) larger can still be served |
@@ -218,7 +218,7 @@ code_execution:
 
 **Large command output.** Inside a script, `terminal()` returns the command's output whole up to 5,000,000 characters, so `json.loads(terminal("gh api ...")["output"])` parses. If you changed [`tool_output.max_bytes`](../configuration.mdx) from its default of 50,000, your limit applies inside scripts too. What a script prints is still limited as below.
 
-**Large output.** Stdout over 50 KB, including what subprocesses print, is shown head-and-tail inline, and the full text is saved under `~/.hermes/cache/exec/` with the path included in the result, so the agent can page through it with `read_file` instead of re-running the script.
+**Large output.** Stdout over 50 KB, including what subprocesses print, is shown head-and-tail inline, and the full text is saved under `~/.hermes/cache/exec/` (pruned after 7 days by gateway housekeeping and on subsequent spills) with the path included in the result, so the agent can page through it with `read_file` instead of re-running the script.
 
 ## How Tool Calls Work Inside Scripts
 

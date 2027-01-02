@@ -30,6 +30,7 @@ from tools.context import hard_stop_pending, propagate_context_to_thread, script
 from tools.registry import registry, tool_error
 from tools.results import POLICY_STOP_KEY
 
+from hermes_constants import get_hermes_dir
 from hermes_time import get_timezone_name
 from tools.code_execution_env import _child_cwd_ladder, _resolve_child_cwd, _resolve_child_python
 from tools.code_execution_rpc import (
@@ -40,6 +41,7 @@ from agent.redaction.as_read import strip_codes
 from agent.redaction.cut import clean_cut
 from tools.results import head_tail_split, truncation_notice
 from tools.code_output_advice import saved_output_advice
+from utils import unlink_files_older_than
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +57,8 @@ MAX_STDOUT_BYTES = 50_000    # 50 KB
 MAX_STDERR_BYTES = 10_000    # 10 KB
 # Hard ceiling on the spilled file (as web_tools' MAX_STORED_TEXT_CHARS): a runaway print loop must not fill the disk.
 MAX_SPILLED_STDOUT_BYTES = 5_000_000
+# Matches cache/terminal-output's 7-day spill window.
+EXEC_CACHE_MAX_AGE_HOURS = 7 * 24
 
 
 def _truncate_stdout_text(stdout_text: str, env: Any = None) -> tuple[str, dict[str, Any]]:
@@ -117,12 +121,22 @@ def _spill_full_stdout(stdout_text: str, env: Any = None) -> Optional[str]:
         if (hosted_path := _persist_hosted(stdout_text, f"exec-stdout-{digest}", env)) is not None:
             return hosted_path or None
         cache_dir = ensure_spill_dir(get_hermes_dir("cache/exec", "exec_spill"), keep_group=True)
+        unlink_files_older_than(cache_dir, "stdout-*.txt", EXEC_CACHE_MAX_AGE_HOURS * 3600)
         path = cache_dir / f"stdout-{digest}.txt"
         write_text_exclusive(path, stdout_text, overwrite=True)
         return to_agent_visible_cache_path(str(path), host_spill=True)
     except Exception as exc:
         logger.debug("Failed to spill execute_code stdout: %s", exc)
         return None
+
+
+def cleanup_exec_cache(max_age_hours: float = EXEC_CACHE_MAX_AGE_HOURS) -> int:
+    """Delete ``stdout-*.txt`` spills in ``cache/exec`` older than *max_age_hours*; returns count removed.
+
+    Same contract as the ``cleanup_*_cache`` helpers the gateway housekeeping loop runs hourly.
+    Does not create ``cache/exec`` if absent.
+    """
+    return unlink_files_older_than(get_hermes_dir("cache/exec", "exec_spill"), "stdout-*.txt", max_age_hours * 3600)
 
 
 def check_sandbox_requirements() -> bool:

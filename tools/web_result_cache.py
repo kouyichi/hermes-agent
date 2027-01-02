@@ -19,8 +19,9 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 from urllib.parse import urlparse
+from hermes_constants import get_hermes_dir
 from tools.registry import CHECK_FN_CACHE_BYPASS, check_fn_cache_scope
-from utils import atomic_json_write
+from utils import atomic_json_write, unlink_files_older_than
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +32,8 @@ DEFAULT_TTL_MINUTES = 20
 
 _INDEX_FILENAME = "extract-index.json"
 _INDEX_MAX_ENTRIES = 500  # oldest entries evicted past this
+# Matches cache/exec and cache/terminal-output's 7-day retention for *.md bodies (incl. truncate-store files).
+WEB_CACHE_MAX_AGE_HOURS = 7 * 24
 
 
 def _web_config() -> dict:
@@ -194,19 +197,120 @@ def _load_index() -> dict:
         return {}
 
 
+def _entry_fetched_at(entry: object) -> float:
+    if not isinstance(entry, dict):
+        return 0.0
+    try:
+        return float(entry.get("fetched_at", 0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _unlink_extract_cache_file(cache_root: Path, raw_path: object) -> bool:
+    """Unlink one extract-cache ``*.cache.md`` file strictly inside *cache_root*.
+
+    Never touches symlinks, paths outside *cache_root*, or truncate-store ``*.md`` files.
+    """
+    if not isinstance(raw_path, str) or not raw_path:
+        return False
+    try:
+        entry_path = Path(raw_path)
+        if entry_path.is_symlink():
+            return False
+        resolved_root = cache_root.resolve()
+        resolved = entry_path.resolve()
+        if resolved.parent != resolved_root or not resolved.name.endswith(".cache.md"):
+            return False
+        if not resolved.is_file():
+            return False
+        resolved.unlink()
+        return True
+    except OSError as exc:
+        logger.debug("Failed to unlink evicted web extract cache file %s: %s", raw_path, exc)
+        return False
+
+
 def _save_index(index: dict) -> None:
     if (d := _cache_dir()) is None:
         return
     path = d / _INDEX_FILENAME
     try:
-        if len(index) > _INDEX_MAX_ENTRIES:
-            newest = sorted(index.items(), key=lambda kv: kv[1].get("fetched_at", 0), reverse=True)
-            index = dict(newest[:_INDEX_MAX_ENTRIES])
+        now = time.time()
+        max_age = ttl_seconds()
+        kept: dict = {}
+        dropped: list[dict] = []
+        for key, entry in index.items():
+            if not isinstance(entry, dict) or (now - _entry_fetched_at(entry)) >= max_age:
+                if isinstance(entry, dict):
+                    dropped.append(entry)
+                continue
+            kept[key] = entry
+        if len(kept) > _INDEX_MAX_ENTRIES:
+            newest = sorted(kept.items(), key=lambda kv: _entry_fetched_at(kv[1]), reverse=True)
+            dropped.extend(entry for _key, entry in newest[_INDEX_MAX_ENTRIES:])
+            kept = dict(newest[:_INDEX_MAX_ENTRIES])
         # CLI, gateway, cron, and subagents all write this index; the replace is atomic, so the worst case
         # under concurrent writers is a lost insert, never a truncated index.
-        atomic_json_write(path, index, indent=None)
+        atomic_json_write(path, kept, indent=None)
     except Exception as exc:
         logger.debug("Failed to save web extract cache index: %s", exc)
+        return
+    surviving_files = {str(entry.get("file", "")) for entry in kept.values()}
+    for entry in dropped:
+        raw_file = entry.get("file")
+        if isinstance(raw_file, str) and raw_file not in surviving_files:
+            _unlink_extract_cache_file(d, raw_file)
+
+
+def _read_index_at(cache_root: Path) -> Optional[dict]:
+    """Read the sidecar index without creating *cache_root*; None if absent or unreadable."""
+    try:
+        data = json.loads((cache_root / _INDEX_FILENAME).read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+
+
+def _prune_missing_index_entries(cache_root: Path) -> None:
+    """Drop index rows whose backing file is no longer present inside *cache_root*."""
+    resolved_root = cache_root.resolve()
+    with _index_lock:
+        index = _read_index_at(cache_root)
+        if index is None:
+            return
+        kept: dict = {}
+        for key, entry in index.items():
+            if not isinstance(entry, dict):
+                continue
+            raw_file = entry.get("file")
+            if not isinstance(raw_file, str) or not raw_file:
+                continue
+            try:
+                file_path = Path(raw_file).resolve()
+                if file_path.parent == resolved_root and file_path.is_file():
+                    kept[key] = entry
+            except OSError:
+                continue
+        if len(kept) != len(index):
+            try:
+                atomic_json_write(cache_root / _INDEX_FILENAME, kept, indent=None)
+            except (OSError, TypeError, ValueError) as exc:
+                logger.debug("Failed to prune web extract cache index: %s", exc)
+
+
+def cleanup_web_cache(max_age_hours: float = WEB_CACHE_MAX_AGE_HOURS) -> int:
+    """Delete ``*.md`` page files in ``cache/web`` older than *max_age_hours* and drop
+    index rows whose files are gone; returns count of files removed.
+
+    Same contract as the ``cleanup_*_cache`` helpers the gateway housekeeping loop runs hourly.
+    Does not create ``cache/web`` if absent. Leaves ``extract-index.json`` in place.
+    """
+    cache_root = get_hermes_dir("cache/web", "web_cache")
+    if not cache_root.is_dir():
+        return 0
+    removed = unlink_files_older_than(cache_root, "*.md", max_age_hours * 3600)
+    _prune_missing_index_entries(cache_root)
+    return removed
 
 
 def _url_digest(url: str, format: Optional[str], provider: str = "") -> str:

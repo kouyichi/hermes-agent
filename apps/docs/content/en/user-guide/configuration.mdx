@@ -26,12 +26,33 @@ See [advanced settings](../reference/advanced-settings.md) for recovery, display
 ├── .env            # API keys and secrets
 ├── auth.json       # OAuth provider credentials (Nous Portal, etc.)
 ├── SOUL.md         # Primary agent identity (slot #1 in system prompt)
+├── state.db        # SQLite session store (+ -wal / -shm sidecars)
 ├── memories/       # Persistent memory (MEMORY.md, USER.md)
 ├── skills/         # Agent-created skills (managed via skill_manage tool)
 ├── cron/           # Scheduled jobs
 ├── sessions/       # Gateway sessions
-└── logs/           # Logs (errors.log, gateway.log — secrets auto-redacted)
+├── logs/           # Logs (errors.log, gateway.log — secrets auto-redacted)
+└── cache/          # Evictable caches and spill files (see retention table below)
 ```
+
+### Retention: Reaped vs. Permanent
+
+| Path | Contents | Reaped by | Size / bound |
+|---|---|---|---|
+| `config.yaml`, `.env`, `auth.json`, `SOUL.md` | Configuration, secrets, OAuth tokens, persona | Never (permanent) | User-managed |
+| `state.db` (`-wal` / `-shm`) | Session transcripts and search index | `sessions.auto_prune` / `hermes sessions prune` / `hermes sessions optimize-storage` | Grows with session history |
+| `memories/`, `skills/`, `cron/`, `sessions/`, `platforms/`, `plugins/` | User/agent state, credentials, pairing, plugins | Never (permanent) | User/agent-managed |
+| `logs/` | Core and command logs | Core logs rotate via `RotatingFileHandler` (default 5 MB × 3 backups) | Other `*.log` files are unrotated unless managed separately |
+| `cache/scratch/` | Scratch directory (`TMPDIR`) | Idle prune after 24 hours (`SCRATCH_MAX_IDLE_HOURS`) | Bounded by idle age |
+| `cache/terminal/` | Local terminal temporary directory | Hourly gateway housekeeping after 24 hours idle | Bounded by idle age |
+| `cache/terminal-output/` | Foreground terminal overflow spills (`out-*.log`) | Pruned after 7 days on overflow | Bounded by age |
+| `cache/exec/` | `execute_code` stdout spills (`stdout-*.txt`) | Hourly gateway housekeeping and on new spills after 7 days | 5 MB per file, bounded by age |
+| `cache/web/` | `web_extract` cached pages (`*.cache.md`) and truncated-page full text (`*.md`) | Index eviction/expiry unlinks `*.cache.md` immediately; hourly gateway housekeeping sweeps all `*.md` files after 7 days | 500 index entries; 2M chars per file |
+| `cache/images/`, `cache/audio/`, `cache/videos/`, `cache/documents/`, `cache/screenshots/` | Media delivery and attachment caches | Hourly gateway housekeeping after 24 hours | Bounded by age |
+| `cache/spillover/`, `cache/pruned/` | Oversized tool results and pruned-result originals | Session delete/prune; unreferenced files swept after `sessions.retention_days` (default 90 days, min 24 hours) | Tracks live `state.db` references |
+| `cache/delegation/` | Delegation live logs and truncated child output | Not age-swept | Grows with delegated runs |
+| `cache/piper-voices/` | Downloaded Piper TTS voice models | Never (permanent until deleted) | Fixed per installed voice |
+| `cache/browser/` | Ephemeral Chromium profiles and launcher records | Owner/reaper lifecycle | Cleaned on shutdown/recovery |
 
 ## Managing Configuration
 
